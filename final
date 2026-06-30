@@ -1,0 +1,360 @@
+import os
+# Restrict math libraries to a single thread to prevent CPU hogging during heavy calculations
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["NUMEXPR_NUM_THREADS"] = "1"
+os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
+
+import sys
+import json
+import math
+import numpy as np
+from scipy.optimize import least_squares, brentq
+from scipy.stats import norm
+
+def build_P0_func(maturities, rates):
+    # Returns a function to calculate the discount factor (value of money) at any future time t
+    def P0(t):
+        if t == 0: return 1.0
+        r = np.interp(t, maturities, rates)
+        return math.exp(-r * t)
+    return P0
+
+def bachelier_swaption_price(F, K, vol_bps, T0, Annuity):
+    # Standard Bachelier market formula for baseline swaption pricing
+    vol = vol_bps * 1e-4
+    if T0 <= 0 or vol <= 0:
+        return max(F - K, 0.0) * Annuity
+    
+    d = (F - K) / (vol * math.sqrt(T0))
+    price = Annuity * ((F - K) * norm.cdf(d) + vol * math.sqrt(T0) * norm.pdf(d))
+    return price
+
+def invert_bachelier(target_price, F, K, T0, Annuity):
+    # Reverse-engineers the implied volatility required to hit a target market price
+    if target_price <= 0: return 0.0
+    
+    def obj(v_bps):
+        return bachelier_swaption_price(F, K, v_bps, T0, Annuity) - target_price
+    
+    try:
+        v_star = brentq(obj, 0.1, 10000.0, xtol=1e-7)
+        return v_star
+    except ValueError:
+        return 100.0 
+
+def calc_V_P(t1, t2, a, sigmas, breakpoints):
+    # Hull-White math: calculates variance of the bond price between two times
+    total = 0.0
+    for i in range(len(sigmas)):
+        s_start = max(t1, breakpoints[i])
+        s_end = min(t2, breakpoints[i+1])
+        if s_start < s_end:
+            term1 = (s_end - s_start)
+            term2 = - (2.0/a) * (math.exp(-a*(t2-s_end)) - math.exp(-a*(t2-s_start)))
+            term3 = (1.0/(2.0*a)) * (math.exp(-2.0*a*(t2-s_end)) - math.exp(-2.0*a*(t2-s_start)))
+            total += (sigmas[i]**2 / a**2) * (term1 + term2 + term3)
+    return total
+
+def calc_V_x(t, a, sigmas, breakpoints):
+    # Hull-White math: calculates variance of the short rate process up to time t
+    total = 0.0
+    for i in range(len(sigmas)):
+        s_start = max(0.0, breakpoints[i])
+        s_end = min(t, breakpoints[i+1])
+        if s_start < s_end:
+            val = (math.exp(-2.0*a*(t-s_end)) - math.exp(-2.0*a*(t-s_start))) / (2.0*a)
+            total += sigmas[i]**2 * val
+    return max(total, 0.0) 
+
+def A_t_T(t, T, a, sigmas, breakpoints, P0_func):
+    # Hull-White math: calculates the zero-coupon bond pricing factor A(t,T)
+    if t >= T: return 1.0
+    VP_t_T = calc_V_P(t, T, a, sigmas, breakpoints)
+    VP_0_T = calc_V_P(0, T, a, sigmas, breakpoints)
+    VP_0_t = calc_V_P(0, t, a, sigmas, breakpoints)
+    exponent = 0.5 * (VP_t_T - VP_0_T + VP_0_t)
+    return (P0_func(T) / P0_func(t)) * math.exp(exponent)
+
+def hw_european_payer_swaption(T0, TN, K, a, sigmas, breakpoints, P0_func):
+    # Prices a simple European swaption using Jamshidian's decomposition trick
+    if T0 <= 0: return 0.0
+    
+    payment_times = np.arange(1.0, (TN - T0) + 1e-5, 1.0)
+    if len(payment_times) == 0:
+        payment_times = np.array([TN - T0])
+    T_payments = T0 + payment_times
+    
+    c = np.ones(len(T_payments)) * K
+    c[-1] += 1.0 
+    
+    def swap_val(x):
+        val = 0.0
+        for i, Ti in enumerate(T_payments):
+            B_val = (1.0 - math.exp(-a*(Ti - T0))) / a
+            A_val = A_t_T(T0, Ti, a, sigmas, breakpoints, P0_func)
+            val += c[i] * A_val * math.exp(-B_val * x)
+        return val - 1.0
+
+    try:
+        x_star = brentq(swap_val, -4.0, 4.0)
+    except ValueError:
+        try: x_star = brentq(swap_val, -15.0, 15.0)
+        except ValueError: x_star = 0.0 
+
+    Vx_T0 = max(calc_V_x(T0, a, sigmas, breakpoints), 1e-12)
+    price = 0.0
+    
+    for i, Ti in enumerate(T_payments):
+        B_val = (1.0 - math.exp(-a*(Ti - T0))) / a
+        A_val = A_t_T(T0, Ti, a, sigmas, breakpoints, P0_func)
+        Xi = A_val * math.exp(-B_val * x_star)
+        
+        sig_p = B_val * math.sqrt(Vx_T0)
+        if sig_p > 1e-12:
+            h = (math.log(P0_func(Ti) / (P0_func(T0) * Xi)) / sig_p) + 0.5 * sig_p
+            d1 = h
+            d2 = h - sig_p
+            put_val = Xi * P0_func(T0) * norm.cdf(-d2) - P0_func(Ti) * norm.cdf(-d1)
+        else:
+            put_val = max(0.0, Xi * P0_func(T0) - P0_func(Ti))
+            
+        price += c[i] * put_val
+        
+    return price
+
+def calibrate_hw(swaption_vols, P0_func, breakpoints, x0=None):
+    # Tweaks model parameters (mean reversion, volatility) until simulated prices match market target vols
+    def residuals(x):
+        a = x[0]
+        sigmas = x[1:]
+        errs = []
+        
+        for vol_data in swaption_vols:
+            T0 = vol_data["expiry"]
+            tenor = vol_data["tenor"]
+            TN = T0 + tenor
+            target_vol = vol_data["vol_bps"]
+            
+            payment_times = np.arange(1.0, tenor + 1e-5, 1.0)
+            if len(payment_times) == 0:
+                payment_times = np.array([tenor])
+                
+            A_market = sum(P0_func(T0 + t) for t in payment_times)
+            F_market = (P0_func(T0) - P0_func(TN)) / A_market
+            K_market = F_market
+            
+            hw_price = hw_european_payer_swaption(T0, TN, K_market, a, sigmas, breakpoints, P0_func)
+            implied_vol_bps = invert_bachelier(hw_price, F_market, K_market, T0, A_market)
+            
+            errs.append(implied_vol_bps - target_vol)
+            
+        return errs
+
+    n_sigmas = len(breakpoints) - 1
+    if x0 is None:
+        x0 = [0.03] + [0.008] * n_sigmas
+        
+    bounds = (
+        [1e-4] + [1e-5] * n_sigmas,  
+        [0.5]  + [0.05] * n_sigmas   
+    )
+    
+    res = least_squares(residuals, x0, bounds=bounds, method='trf', ftol=1e-10, xtol=1e-10)
+    return res.x
+
+def price_bermudan_tree(spec, a, sigmas, breakpoints, P0_func):
+    # Builds a trinomial tree grid of future rates to price the Bermudan swaption by working backward in time
+    exercise_dates = sorted([float(x) for x in spec["exercise_dates"]])
+    swap_end = float(spec["swap_end"])
+    strike = float(spec["strike"])
+    notional = float(spec["notional"])
+    
+    times_set = set([0.0, swap_end])
+    for e in exercise_dates: times_set.add(e)
+    sorted_times = sorted(list(times_set))
+    
+    dt_max = 1.0 / 36.0 
+    t_grid = []
+    
+    for i in range(len(sorted_times)-1):
+        t_start = sorted_times[i]
+        t_end = sorted_times[i+1]
+        steps = math.ceil((t_end - t_start) / dt_max)
+        if steps == 0: continue
+        for k in range(steps):
+            t_grid.append(t_start + k * (t_end - t_start) / steps)
+    t_grid.append(sorted_times[-1])
+    
+    t_grid = np.array(t_grid)
+    M = len(t_grid) - 1
+    
+    Vm_list = []
+    for m in range(M):
+        t_start = t_grid[m]
+        t_end = t_grid[m+1]
+        
+        Vm = 0.0
+        for i in range(len(sigmas)):
+            s_s = max(t_start, breakpoints[i])
+            s_e = min(t_end, breakpoints[i+1])
+            if s_s < s_e:
+                val = (math.exp(-2.0*a*(t_end - s_e)) - math.exp(-2.0*a*(t_end - s_s))) / (2.0*a)
+                Vm += sigmas[i]**2 * val
+        Vm_list.append(Vm)
+        
+    dx = math.sqrt(3.0 * max(Vm_list)) if len(Vm_list) > 0 and max(Vm_list) > 1e-12 else 1e-4
+    max_variance = max(calc_V_x(swap_end, a, sigmas, breakpoints), 1e-12)
+    
+    J = int(math.ceil(5.0 * math.sqrt(max_variance) / dx)) + 5
+    J = min(J, 400) 
+    
+    x_grid = np.arange(-J, J + 1) * dx
+    V_values = np.zeros(2 * J + 1) 
+    
+    exercise_set = set([round(e, 6) for e in exercise_dates])
+    
+    for m in range(M - 1, -1, -1):
+        t_curr = t_grid[m]
+        t_next = t_grid[m+1]
+        dt = t_next - t_curr
+        
+        if round(t_curr, 6) in exercise_set:
+            payment_times = np.arange(t_curr + 1.0, swap_end + 1e-5, 1.0)
+            if len(payment_times) == 0:
+                payment_times = np.array([swap_end])
+                
+            exercise_vals = np.zeros_like(x_grid)
+            for Ti in payment_times:
+                A_val = A_t_T(t_curr, Ti, a, sigmas, breakpoints, P0_func)
+                B_val = (1.0 - math.exp(-a*(Ti - t_curr))) / a
+                P_Te_Ti = A_val * np.exp(-B_val * x_grid)
+                exercise_vals += strike * P_Te_Ti
+                
+            P_Te_TN = A_t_T(t_curr, swap_end, a, sigmas, breakpoints, P0_func) * \
+                      np.exp(-((1.0 - math.exp(-a*(swap_end - t_curr))) / a) * x_grid)
+                      
+            swap_val = 1.0 - P_Te_TN - exercise_vals
+            exercise_vals = np.maximum(swap_val, 0.0)
+            V_values = np.maximum(V_values, exercise_vals)
+
+        M_j = x_grid * math.exp(-a * dt)
+        k_idx = np.round(M_j / dx).astype(int)
+        k_idx = np.clip(k_idx, -J + 1, J - 1)
+        
+        epsilon = M_j - k_idx * dx
+        Vm = Vm_list[m]
+        
+        p_u = (Vm + epsilon**2 + epsilon * dx) / (2.0 * dx**2)
+        p_d = (Vm + epsilon**2 - epsilon * dx) / (2.0 * dx**2)
+        p_m = 1.0 - p_u - p_d
+        
+        base_idx = k_idx + J
+        expected_V = p_u * V_values[base_idx + 1] + p_m * V_values[base_idx] + p_d * V_values[base_idx - 1]
+        
+        A_val = A_t_T(t_curr, t_next, a, sigmas, breakpoints, P0_func)
+        B_val = (1.0 - math.exp(-a*(t_next - t_curr))) / a
+        discount = A_val * np.exp(-B_val * x_grid)
+        
+        V_values = discount * expected_V
+        
+    return V_values[J] * notional
+
+def main():
+    # Pipeline: loads data, builds curve, calibrates, prices, and bumps inputs to calculate Vega/Delta
+    data = json.loads(sys.stdin.read())
+    zero_curve = data["zero_curve"]
+    swaption_vols = data["swaption_vols"]
+    spec = data["bermudan_spec"]
+
+    exercise_dates = sorted([float(x) for x in spec["exercise_dates"]])
+    swap_end = float(spec["swap_end"])
+
+    breakpoints = [0.0] + exercise_dates
+    if breakpoints[-1] < swap_end:
+        breakpoints.append(swap_end)
+    
+    maturities = [float(pt["maturity"]) for pt in zero_curve]
+    rates = [float(pt["rate"]) for pt in zero_curve]
+    base_P0_func = build_P0_func(maturities, rates)
+
+    curve = []
+    for i, pt in enumerate(zero_curve):
+        T = float(pt["maturity"])
+        df = base_P0_func(T)
+        
+        if i < len(zero_curve) - 1:
+            T_next = float(zero_curve[i+1]["maturity"])
+            fw = - (math.log(base_P0_func(T_next)) - math.log(df)) / (T_next - T)
+        else:
+            T_prev = float(zero_curve[i-1]["maturity"])
+            fw = - (math.log(df) - math.log(base_P0_func(T_prev))) / (T - T_prev)
+            
+        curve.append({
+            "maturity": T,
+            "discount_factor": float(round(df, 4)),
+            "forward_rate": float(round(fw, 4))
+        })
+
+    safe_vols = [{"expiry": float(v["expiry"]), "tenor": float(v["tenor"]), "vol_bps": float(v["vol_bps"])} for v in swaption_vols]
+    base_params = calibrate_hw(safe_vols, base_P0_func, breakpoints)
+    a_cal = float(base_params[0])
+    sig_cal = [float(s) for s in base_params[1:]]
+
+    price_dollars = float(price_bermudan_tree(spec, a_cal, sig_cal, breakpoints, base_P0_func))
+
+    vega_results = []
+    for i in range(len(safe_vols)):
+        bumped_vols = []
+        for j, v in enumerate(safe_vols):
+            bumped_vols.append({
+                "expiry": v["expiry"], 
+                "tenor": v["tenor"], 
+                "vol_bps": v["vol_bps"] + (1.0 if i == j else 0.0)
+            })
+            
+        # Passing x0=base_params prevents math optimization from getting wildly off track during small bumps
+        bumped_params = calibrate_hw(bumped_vols, base_P0_func, breakpoints, x0=base_params)
+        bumped_price = float(price_bermudan_tree(spec, bumped_params[0], bumped_params[1:], breakpoints, base_P0_func))
+        
+        vega_results.append({
+            "expiry": safe_vols[i]["expiry"],
+            "tenor": safe_vols[i]["tenor"],
+            "vega_dollars_per_bp": float(round(bumped_price - price_dollars, 4))
+        })
+
+    delta_results = []
+    for i in range(len(zero_curve)):
+        bumped_rates = rates.copy()
+        bumped_rates[i] += 0.0001
+        
+        bumped_P0_func = build_P0_func(maturities, bumped_rates)
+        
+        bumped_params = calibrate_hw(safe_vols, bumped_P0_func, breakpoints, x0=base_params)
+        bumped_price = float(price_bermudan_tree(spec, bumped_params[0], bumped_params[1:], breakpoints, bumped_P0_func))
+        
+        delta_results.append({
+            "maturity": float(zero_curve[i]["maturity"]),
+            "delta_dollars_per_bp": float(round(bumped_price - price_dollars, 4))
+        })
+
+    calibration = {
+        "model": "Hull-White",
+        "parameters": {"mean_reversion": float(round(a_cal, 6))}
+    }
+    for i, s in enumerate(sig_cal):
+        calibration["parameters"][f"sigma_{i+1}"] = float(round(s, 6))
+
+    output = {
+        "curve": curve,
+        "calibration": calibration,
+        "price_dollars": float(round(price_dollars, 2)),
+        "vega": vega_results,
+        "delta": delta_results
+    }
+
+    print(json.dumps(output, indent=2))
+
+if __name__ == "__main__":
+    main()
